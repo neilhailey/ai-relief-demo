@@ -3,16 +3,57 @@ import base64
 import os
 from pathlib import Path
 import logging
+import mimetypes
 
 import numpy as np
 from PIL import Image
 
 logger = logging.getLogger(__name__)
 
-# gpt-image-1 was retired by OpenAI; override with IMAGE_MODEL env var if needed.
-IMAGE_MODEL = os.getenv("IMAGE_MODEL", "gpt-image-1.5")
+# OpenAI keeps retiring image models (gpt-image-1, then gpt-image-1.5), so try
+# IMAGE_MODEL first and fall back through the rest when one "does not exist".
+IMAGE_MODEL = os.getenv("IMAGE_MODEL", "gpt-image-2")
+_FALLBACK_MODELS = ["gpt-image-2", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst"]
 # Set explicitly: newer models default to "low" quality, which loses fine relief detail.
 IMAGE_QUALITY = os.getenv("IMAGE_QUALITY", "medium")
+
+_working_model: str | None = None
+
+
+def _is_missing_model(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return "does not exist" in msg or "model_not_found" in msg or (
+        "invalid_value" in msg and "'param': 'model'" in msg
+    )
+
+
+def _image_file(path: Path) -> tuple:
+    # Bytes rather than an open file, so a fallback retry can resend it
+    mime = mimetypes.guess_type(path.name)[0] or "image/png"
+    return (path.name, path.read_bytes(), mime)
+
+
+async def _image_call(client, method: str, image: tuple | None = None, **kwargs):
+    """client.images.<method>(...) with automatic fallback past retired models."""
+    global _working_model
+    candidates = [m for m in dict.fromkeys(
+        [_working_model, IMAGE_MODEL, *_FALLBACK_MODELS]) if m]
+    last_exc: Exception | None = None
+    for model in candidates:
+        try:
+            call = getattr(client.images, method)
+            extra = {"image": image} if image is not None else {}
+            resp = await call(model=model, quality=IMAGE_QUALITY, **extra, **kwargs)
+            if model != _working_model:
+                logger.info("Image model in use: %s", model)
+            _working_model = model
+            return resp
+        except Exception as exc:
+            if not _is_missing_model(exc):
+                raise
+            logger.warning("Image model %s unavailable, trying next: %s", model, exc)
+            last_exc = exc
+    raise last_exc  # every candidate is gone
 
 # ── Visual render prompt (shown to user for selection) ──────────────────────
 # Framing prefix goes FIRST because gpt-image-1 weights early tokens most
@@ -115,9 +156,8 @@ async def generate_images(
 
     async def _gen(styled_prompt: str, idx: int) -> dict:
         logger.info("Generating visual image %d  size=%s …", idx, size)
-        response = await client.images.generate(
-            model=IMAGE_MODEL,
-            quality=IMAGE_QUALITY,
+        response = await _image_call(
+            client, "generate",
             prompt=styled_prompt,
             n=1,
             size=size,
@@ -198,11 +238,9 @@ async def enhance_uploaded_for_carving(
         "Professional bas-relief carving design suitable for CNC machining."
     )
 
-    with open(source_image, "rb") as f:
-        response = await client.images.edit(
-            model=IMAGE_MODEL,
-            quality=IMAGE_QUALITY,
-            image=f,
+    response = await _image_call(
+            client, "edit",
+            image=_image_file(source_image),
             prompt=enhance_prompt_text,
             n=1,
             size="1024x1024",
@@ -287,11 +325,9 @@ async def generate_heightmap(
     )
     logger.info("Generating heightmap from selected image  prompt: %s …", prompt[:60])
 
-    with open(source_image, "rb") as f:
-        response = await client.images.edit(
-            model=IMAGE_MODEL,
-            quality=IMAGE_QUALITY,
-            image=f,
+    response = await _image_call(
+            client, "edit",
+            image=_image_file(source_image),
             prompt=heightmap_prompt,
             n=1,
             size=size,
